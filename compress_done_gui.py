@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-compress_done_gui.py — Nén MP3 trong thư mục Done -> 32kbps, có cửa sổ tiến độ.
+compress_done_gui.py — Nén MP3 trong thư mục đã chọn -> 32kbps, có cửa sổ tiến độ.
 """
 
 import shutil
@@ -10,9 +10,9 @@ import threading
 import time
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, scrolledtext
+from tkinter import ttk, scrolledtext, filedialog, messagebox
 
-TARGET_DIR = Path(r"C:\Users\Windows\Documents\MEGA\Python\alicesw\downloaded\mp3\File5-10Mb\Done")
+DEFAULT_DIR = Path(r"C:\Users\Windows\Documents\MEGA\Python\alicesw\downloaded\mp3\File5-10Mb\Done")
 BITRATE    = "32k"
 TARGET_KBPS = 32
 MIN_AGE_SEC = 5
@@ -60,15 +60,26 @@ def compress(src: Path) -> bool:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("MP3 Compressor — Done folder")
-        self.geometry("700x480")
+        self.title("MP3 Compressor")
+        self.geometry("700x520")
         self.resizable(True, True)
-        self._build_ui()
         self._stop = False
-        self.after(200, self._start_worker)
+        self._running = False
+        self._dir = DEFAULT_DIR if DEFAULT_DIR.exists() else None
+        self._build_ui()
 
     def _build_ui(self):
         pad = {"padx": 10, "pady": 4}
+
+        # Folder picker row
+        dir_fr = tk.Frame(self)
+        dir_fr.pack(fill="x", **pad)
+        tk.Label(dir_fr, text="Thư mục:").pack(side="left")
+        self._var_dir = tk.StringVar(value=str(self._dir) if self._dir else "")
+        tk.Entry(dir_fr, textvariable=self._var_dir, state="readonly").pack(
+            side="left", fill="x", expand=True, padx=6)
+        self._btn_pick = tk.Button(dir_fr, text="Chọn thư mục...", command=self._on_pick)
+        self._btn_pick.pack(side="left")
 
         # Stats row
         stats_fr = tk.Frame(self)
@@ -85,7 +96,7 @@ class App(tk.Tk):
         self._progress.pack(fill="x", padx=10, pady=2)
 
         # Current file label
-        self._lbl_cur = tk.Label(self, text="Đang quét...", anchor="w",
+        self._lbl_cur = tk.Label(self, text="Chọn thư mục rồi bấm Bắt đầu.", anchor="w",
                                   wraplength=680, justify="left")
         self._lbl_cur.pack(fill="x", padx=10)
 
@@ -98,9 +109,9 @@ class App(tk.Tk):
         self._log.tag_config("fail", foreground="#c0392b")
         self._log.tag_config("info", foreground="#2255aa")
 
-        # Stop button
-        self._btn = tk.Button(self, text="Dừng", command=self._on_stop,
-                               bg="#e74c3c", fg="white", font=("Arial", 10, "bold"))
+        # Start / Stop button
+        self._btn = tk.Button(self, text="Bắt đầu", command=self._on_start,
+                               bg="#1a7a1a", fg="white", font=("Arial", 10, "bold"))
         self._btn.pack(pady=6)
 
     def _log_line(self, text, tag=""):
@@ -109,30 +120,57 @@ class App(tk.Tk):
         self._log.see("end")
         self._log.configure(state="disabled")
 
+    def _on_pick(self):
+        init = str(self._dir) if self._dir else ""
+        chosen = filedialog.askdirectory(title="Chọn thư mục chứa file MP3",
+                                          initialdir=init)
+        if chosen:
+            self._dir = Path(chosen)
+            self._var_dir.set(chosen)
+
+    def _on_start(self):
+        if self._running:
+            return
+        if not FFMPEG:
+            messagebox.showerror("Thiếu ffmpeg", "Không tìm thấy ffmpeg trong PATH.")
+            return
+        if not self._dir or not self._dir.is_dir():
+            messagebox.showwarning("Chưa chọn thư mục", "Hãy chọn thư mục chứa file MP3 trước.")
+            return
+
+        self._running = True
+        self._stop = False
+        self._btn.configure(text="Dừng", command=self._on_stop, bg="#e74c3c", state="normal")
+        self._btn_pick.configure(state="disabled")
+        for lbl, txt in ((self._lbl_ok, "✓ OK: 0"), (self._lbl_skip, "↷ Skip: 0"),
+                          (self._lbl_fail, "✗ Lỗi: 0"), (self._lbl_total, "Tổng: –")):
+            lbl.configure(text=txt)
+        self._progress.configure(value=0)
+        self._lbl_cur.configure(text="Đang quét...")
+        threading.Thread(target=self._worker, args=(self._dir,), daemon=True).start()
+
     def _on_stop(self):
         self._stop = True
         self._btn.configure(text="Đang dừng...", state="disabled")
 
-    def _start_worker(self):
-        threading.Thread(target=self._worker, daemon=True).start()
+    def _finish(self):
+        self._running = False
+        self._btn_pick.configure(state="normal")
+        self._btn.configure(text="Bắt đầu", command=self._on_start,
+                            bg="#1a7a1a", state="normal")
 
-    def _worker(self):
-        if not FFMPEG:
-            self.after(0, self._log_line, "[!] Không tìm thấy ffmpeg trong PATH.", "fail")
-            return
-        if not TARGET_DIR.exists():
-            self.after(0, self._log_line, f"[!] Không tìm thấy thư mục:\n{TARGET_DIR}", "fail")
-            return
-
-        files = sorted(TARGET_DIR.glob("*.mp3"))
+    def _worker(self, target_dir: Path):
+        files = sorted(target_dir.glob("*.mp3"))
         total = len(files)
         if total == 0:
-            self.after(0, self._log_line, f"[i] Không có file .mp3 nào trong:\n{TARGET_DIR}", "info")
+            self.after(0, self._log_line, f"[i] Không có file .mp3 nào trong:\n{target_dir}", "info")
+            self.after(0, lambda: self._lbl_cur.configure(text="Không có file để nén."))
+            self.after(0, self._finish)
             return
 
         self.after(0, lambda: self._lbl_total.configure(text=f"Tổng: {total}"))
         self.after(0, lambda: self._progress.configure(maximum=total))
-        self.after(0, self._log_line, f"[i] Thư mục: {TARGET_DIR}", "info")
+        self.after(0, self._log_line, f"[i] Thư mục: {target_dir}", "info")
         self.after(0, self._log_line, f"[i] Tổng file: {total}", "info")
 
         ok = fail = skip = 0
@@ -180,8 +218,7 @@ class App(tk.Tk):
         summary = f"\nHoàn thành: {ok} OK  |  {skip} skip  |  {fail} lỗi  /  {total} file"
         self.after(0, self._log_line, summary, "info")
         self.after(0, lambda: self._lbl_cur.configure(text="✓ Xong!"))
-        self.after(0, lambda: self._btn.configure(text="Đóng", bg="#2c3e50", state="normal",
-                                                   command=self.destroy))
+        self.after(0, self._finish)
 
 
 if __name__ == "__main__":

@@ -385,6 +385,215 @@ def get_html(url: str, retries: int = 3):
     return None
 
 
+# ════════════════════════════════════════════════════════════
+#  alicesw GIAO DIỆN MỚI (đổi 2026-11-22): web Next.js + API JSON /api/v1
+#  - Link truyện /novel/<id>.html (ID cũ) CHẾT HẾT; truyện giờ là /books/<book_no> (book_no 6 chữ số, khác hẳn ID cũ)
+#  - Danh sách theo tag : GET /api/v1/search/books?tag=母子&sort=latest&page=N&page_size=100
+#                         (có sẵn chapter_count, word_count, view_count, favorite_count, is_finished, updated_at)
+#  - Thông tin truyện   : trang /books/<book_no> nhúng JSON "initialBook" (status completed / ongoing, tags...)
+#  - Danh sách chương   : GET /api/v1/books/<id nội bộ>/chapters  (trang truyện chỉ hiện 20 chương đầu)
+#  - Nội dung chương    : GET /api/v1/chapters/<chapter_no> ⇒ data.content (CÓ CHÈN KÝ TỰ ẨN làm dấu ⇒ phải lọc)
+#  Truyện đã tải hồi web cũ: GIỮ NGUYÊN ID cũ làm khoá (state, tên file, uid trên web nghe) — downloaded/_book_map.json
+#  ghi ID cũ ⇒ book_no (do "_Tool/1-Tải truyện/alicesw_ghep_id.py" của repo Audio ghép theo danh sách chương / chương 1).
+#  Khoá của truyện: ID cũ (< 100000) nếu đã ghép, không thì book_no.
+# ════════════════════════════════════════════════════════════
+API_URL = BASE_URL + "/api/v1"
+BOOK_MAP_FILE = Path(__file__).resolve().parent / "downloaded" / "_book_map.json"
+NEW_ID_MIN = 100000  # book_no của web mới luôn ≥ 100000; ID cũ ≤ ~55000
+_ZW_RE = re.compile("[­​-‏⁠-⁤﻿]")  # ký tự ẩn web chèn vào nội dung chương
+_book_map = None        # {ID cũ: book_no}
+_book_map_rev = None    # {book_no: ID cũ}
+_api_ids: dict = {}     # khoá truyện ⇒ id nội bộ API (để lấy danh sách chương)
+
+
+def load_book_map(reload: bool = False) -> dict:
+    """{ID cũ (str): book_no (str)} từ downloaded/_book_map.json"""
+    global _book_map, _book_map_rev
+    if _book_map is None or reload:
+        try:
+            with open(BOOK_MAP_FILE, encoding="utf-8") as f:
+                _book_map = {str(k): str(v) for k, v in json.load(f).get("old_to_no", {}).items()}
+        except (FileNotFoundError, ValueError):
+            _book_map = {}
+        _book_map_rev = {v: k for k, v in _book_map.items()}
+    return _book_map
+
+
+def key_for_book_no(book_no) -> str:
+    """Khoá lưu truyện: ID cũ nếu truyện này đã tải hồi web cũ (đã ghép), không thì book_no"""
+    load_book_map()
+    return _book_map_rev.get(str(book_no), str(book_no))
+
+
+def novel_url_for_key(key) -> str:
+    """Khoá ⇒ link ghi ở đầu file ("Nguồn"). ID cũ giữ dạng /novel/<id>.html (các tool khác đọc ID từ đây)."""
+    key = str(key)
+    return f"{BASE_URL}/books/{key}" if int(key) >= NEW_ID_MIN else f"{BASE_URL}/novel/{key}.html"
+
+
+def novel_key(url: str) -> str:
+    m = re.search(r"/(?:novel|books)/(\d+)", url)
+    return m.group(1) if m else url
+
+
+def book_no_for_key(key):
+    """Khoá ⇒ book_no trên web mới (None nếu ID cũ chưa ghép được)"""
+    key = str(key)
+    return key if int(key) >= NEW_ID_MIN else load_book_map().get(key)
+
+
+def _rotate_after_fail():
+    """Lỗi / bị chặn ⇒ đổi IP (1 thread đổi, các thread khác chờ) — dùng chung cho HTML và API"""
+    if VPN_TYPE == "none":
+        return
+    if _html_rotate_lock.acquire(blocking=False):
+        _log("Loi API / bi chan -> doi IP roi thu lai...", "warn")
+        _html_rotate_done.clear()
+        try:
+            rotate_ip()
+        finally:
+            _html_rotate_done.set()
+            _html_rotate_lock.release()
+    else:
+        _html_rotate_done.wait(timeout=60)
+
+
+def api_get(path: str, params: dict = None, retries: int = 3):
+    """GET /api/v1<path> ⇒ data (None nếu 404 / lỗi sau `retries` lần)"""
+    for round_i in range(retries):
+        try:
+            resp = session.get(API_URL + path, params=params, timeout=20,
+                               headers={"Accept": "application/json"})
+            if resp.status_code == 404:
+                return None
+            if resp.status_code == 400:
+                print(f"  [API] {path}: {resp.text[:120]}")
+                return None
+            resp.raise_for_status()
+            j = resp.json()
+            if j.get("code") in (0, 200):
+                return j.get("data")
+            print(f"  [API] {path}: code {j.get('code')} {j.get('message')}")
+        except Exception as e:
+            print(f"  [Loi API] {path} (vong {round_i+1}): {e}")
+        if round_i < retries - 1:
+            _rotate_after_fail()
+            time.sleep(3)
+    return None
+
+
+def _iso_to_date(s: str) -> str:
+    """'2026-11-26T22:52:53+08:00' ⇒ '2026-11-26 22:52' (giống ngày cập nhật của web cũ)"""
+    return s[:16].replace("T", " ") if s else "?"
+
+
+def api_book_stub(it: dict) -> dict:
+    """1 truyện trong /search/books ⇒ stub (cùng khoá với parse_novel_list_page cũ + số liệu web mới)"""
+    key = key_for_book_no(it["book_no"])
+    return {
+        "title":       it.get("title", ""),
+        "novel_url":   novel_url_for_key(key),
+        "author":      it.get("original_author") or it.get("author_name") or "Khong ro",
+        "words":       str(it.get("word_count", "?")),
+        "update_date": _iso_to_date(it.get("updated_at", "")),
+        "key":         key,
+        "book_no":     str(it["book_no"]),
+        "api_id":      it.get("id"),
+        "chapters":    it.get("chapter_count", 0),
+        "word_count":  it.get("word_count", 0),
+        "views":       it.get("view_count", 0),
+        "favs":        it.get("favorite_count", 0),
+        "finished":    bool(it.get("is_finished")),
+        "synopsis":    it.get("synopsis", ""),
+        "tags":        it.get("tags", []),
+    }
+
+
+def api_last_chapter_date(api_id):
+    """Ngày ra chương cuối (YYYY-MM-DD, giờ web +08:00) — khác updated_at của truyện (sửa thông tin cũng đổi).
+    None nếu lỗi mạng."""
+    chs = api_get(f"/books/{api_id}/chapters")
+    if chs is None:
+        return None
+    return max((c.get("published_at") or "" for c in chs), default="")[:10]
+
+
+def stats_entry(prev, views, favs, upd: str, api_id, fetch: bool) -> list:
+    """1 mục alicesw_stats.json: [lượt xem, lượt thích, ngày chương cuối, updated_at lúc lấy ngày đó].
+    updated_at trên web không đổi so với lần trước ⇒ dùng lại ngày chương cuối đã lấy (khỏi hỏi web);
+    đổi / chưa có ⇒ hỏi danh sách chương (chỉ khi fetch=True, tức truyện có trong kho), không thì tạm lấy updated_at."""
+    upd = (upd or "").strip("?")[:16].replace("T", " ")  # ISO hoặc "YYYY-MM-DD HH:MM" ⇒ cùng 1 dạng
+    if prev and len(prev) > 3 and prev[3] == upd and prev[2]:
+        last = prev[2]
+    elif fetch and api_id:
+        last = api_last_chapter_date(api_id)
+        time.sleep(DELAY)
+        if not last:
+            return [views, favs, prev[2] if prev and len(prev) > 2 else upd[:10], ""]  # lỗi ⇒ lần sau hỏi lại
+    else:
+        return [views, favs, upd[:10], ""]
+    return [views, favs, last, upd]
+
+
+def api_list_page(params: dict, page: int, page_size: int = 100):
+    """1 trang /search/books ⇒ (list stub, tổng số trang). Lỗi ⇒ (None, 0)."""
+    like = params.get("_tag_like")
+    d = api_get("/search/books", {**{k: v for k, v in params.items() if not k.startswith("_")},
+                                  "page": page, "page_size": page_size})
+    if d is None:
+        return None, 0
+    stubs = []
+    for it in d.get("items", []):
+        if like and like not in it.get("title", "") and not any(like in t for t in it.get("tags") or []):
+            continue  # chỉ nhắc từ khoá trong giới thiệu ⇒ không phải truyện đúng tag
+        if it.get("book_no"):
+            _api_ids[key_for_book_no(it["book_no"])] = it.get("id")
+            stubs.append(api_book_stub(it))
+    return stubs, int(d.get("total_pages") or 0)
+
+
+def listing_params(base_url: str):
+    """Link trang tìm của web (cũ lẫn mới) ⇒ tham số API /search/books; None nếu không phải trang tìm.
+    /search?tag=母子 ⇒ {tag: 母子} (đúng tag);  /search?q=母子(&f=tag) ⇒ {q: 母子} (từ khoá). Luôn sắp mới cập nhật trước."""
+    from urllib.parse import urlparse, parse_qs
+    u = urlparse(base_url)
+    if not u.path.rstrip("/").endswith("/search"):
+        return None
+    qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+    sort = qs.get("sort", "latest")
+    sort = sort if sort in ("latest", "view_count") else "latest"  # web cũ: update_time_DESC ⇒ latest
+    if qs.get("tag"):
+        return {"tag": qs["tag"], "sort": sort}
+    # q=母子&f=tag (link web cũ) ⇒ tìm theo TỪ KHOÁ rồi chỉ giữ truyện có tag CHỨA 母子 (母子乱伦, 母子恋...) hoặc tên có 母子.
+    # Đo 2026-11-29: lọc đúng tag "母子" ~2200 truyện; từ khoá ~4100 nhưng ~1800 truyện chỉ nhắc 母子 trong giới thiệu.
+    if qs.get("f") == "tag" and qs.get("q"):
+        return {"q": qs["q"], "sort": sort, "_tag_like": qs["q"]}
+    if qs.get("q"):
+        return {"q": qs["q"], "sort": sort}
+    return None
+
+
+def _next_flight_json(soup, key: str):
+    """Trang Next.js nhúng dữ liệu trong self.__next_f.push([1,"<chuỗi JSON>"]) ⇒ ghép các chuỗi, tìm "key":{...}"""
+    chunks = []
+    for sc in soup.find_all("script"):
+        s = sc.string or ""
+        for m in re.finditer(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)', s):
+            try:
+                chunks.append(json.loads(m.group(1)))
+            except ValueError:
+                pass
+    flight = "".join(chunks)
+    i = flight.find(f'"{key}":')
+    if i < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(flight, i + len(key) + 3)
+        return obj
+    except ValueError:
+        return None
+
+
 # Fallback tag map cho layout Hán ngữ (khi IP ngoại quốc)
 _TAG_MAP: dict[str, str] = {
     "乱伦": "Loạn luân", "母子": "Mẹ con", "母女": "Mẹ con gái",
@@ -939,6 +1148,28 @@ def iter_listing_pages(base_url: str, max_pages: int = 0, reverse: bool = False)
     Generator: tra ve tung trang listing mot lan, moi yield la list[dict] cua trang do.
     reverse=True: tai tu trang CUOI nguoc len trang 1, danh sach tung trang cung dao nguoc.
     """
+    params = listing_params(base_url)
+    if params is not None:  # web mới: lấy danh sách qua API (100 truyện / trang)
+        print(f"\n[*] Listing (API): {params}  {'[NGUOC]' if reverse else ''}")
+        first, total_pages = api_list_page(params, 1)
+        if first is None:
+            print("[!] Khong the tai trang dau.")
+            return
+        if max_pages > 0:
+            total_pages = min(total_pages, max_pages)
+        print(f"[*] Tong so trang: {total_pages}")
+        pages = range(total_pages, 0, -1) if reverse else range(1, total_pages + 1)
+        for page in pages:
+            if page == 1:
+                stubs = first
+            else:
+                time.sleep(DELAY)
+                print(f"  [{page}/{total_pages}] Dang tai trang {page}...", end="\r", flush=True)
+                stubs, _ = api_list_page(params, page)
+            if stubs:
+                yield page, total_pages, (list(reversed(stubs)) if reverse else stubs)
+        return
+
     is_search = "/search" in base_url
     param_name = "p" if is_search else "page"
     url_clean = re.sub(rf"[?&]{param_name}=\d+", "", base_url)
@@ -994,6 +1225,9 @@ def get_all_pages_from_listing(base_url: str, max_pages: int = 0) -> list:
 
 
 def get_novel_info(novel_url: str):
+    """Thông tin truyện. Web mới: /books/<book_no>, hoặc /novel/<ID cũ>.html (tra _book_map.json ra book_no)."""
+    if "/books/" in novel_url or "/novel/" in novel_url:
+        return get_book_info(novel_url)
     soup = get_html(novel_url)
     if not soup:
         return None
@@ -1085,7 +1319,56 @@ def get_novel_info(novel_url: str):
     }
 
 
+def get_book_info(novel_url: str):
+    """Web mới: trang /books/<book_no> ⇒ JSON "initialBook" ⇒ dict cùng khoá như get_novel_info cũ (+ book_no, views...)"""
+    key = novel_key(novel_url)
+    book_no = key if "/books/" in novel_url else book_no_for_key(key)
+    if not book_no:
+        _log(f"  ID cu {key}: chua ghep duoc voi web moi (_book_map.json) -> bo qua", "warn")
+        return None
+    soup = get_html(f"{BASE_URL}/books/{book_no}")
+    if not soup or soup is _REDIRECT_SENTINEL:
+        return None
+    b = _next_flight_json(soup, "initialBook")
+    if not b or not b.get("id"):
+        _log(f"  /books/{book_no}: khong doc duoc thong tin truyen", "warn")
+        return None
+    key = key_for_book_no(book_no)
+    _api_ids[key] = b["id"]
+    tags = [t for t in [b.get("category_name")] + list(b.get("tags") or []) if t]
+    return {
+        "title":     b.get("title", ""),
+        "author":    b.get("original_author") or b.get("author_name") or "Khong ro",
+        "novel_id":  key,
+        "novel_url": novel_url_for_key(key),
+        "tags_vi":   [],
+        "tags_cn":   list(dict.fromkeys(tags)),
+        "status_vi": "",
+        "status_cn": "已完结" if b.get("status") == "completed" else "连载中",
+        "book_no":   str(book_no),
+        "api_id":    b["id"],
+        "chapters":  b.get("total_chapters", 0),
+        "views":     b.get("views_count", 0),
+        "favs":      b.get("favorites_count", 0),
+    }
+
+
 def get_chapter_list(novel_id: str) -> list:
+    if str(novel_id).isdigit() and (int(novel_id) >= NEW_ID_MIN or str(novel_id) in load_book_map()
+                                    or str(novel_id) in _api_ids):
+        api_id = _api_ids.get(str(novel_id))
+        if not api_id:
+            book_no = book_no_for_key(novel_id)
+            d = api_get(f"/books/by-no/{book_no}") if book_no else None
+            api_id = d and d.get("id")
+            if not api_id:
+                return []
+            _api_ids[str(novel_id)] = api_id
+        data = api_get(f"/books/{api_id}/chapters") or []
+        data.sort(key=lambda c: (c.get("chapter_number") or 0))
+        return [{"title": c.get("display_title") or c.get("title") or f"第{i}章",
+                 "url": f"{BASE_URL}/read/{c['chapter_no']}"}
+                for i, c in enumerate(data, 1) if c.get("chapter_no")]
     url  = f"{BASE_URL}/other/chapters/id/{novel_id}.html"
     soup = get_html(url)
     if not soup:
@@ -1147,6 +1430,20 @@ def _fetch_chapter_once(chapter_url: str, novel_title: str = "", ch_title_hint: 
     Neu URL bi redirect sang jjwxc.net (chuong bi xoa/an), tra ve placeholder
     thay vi rong de pipeline khong retry va khong ghi vao failed.
     """
+    m_read = re.search(r"/read/(\d+)", chapter_url)
+    if m_read:  # web mới: nội dung qua API
+        d = api_get(f"/chapters/{m_read.group(1)}")
+        if not d:
+            return [], ""
+        ch = d.get("chapter") or {}
+        title = ch.get("display_title") or ch.get("title") or ch_title_hint
+        if not d.get("can_read") or not d.get("content"):
+            label = " - ".join(p for p in [novel_title, ch_title_hint] if p) or chapter_url[-40:]
+            _log(f"[THIEU] {label} - chuong bi khoa / khong co noi dung", "warn")
+            return [f"[{label} - bi thieu can xem lai]"], "(bi thieu - can xem lai)"
+        text = _ZW_RE.sub("", d["content"])
+        return [ln.strip() for ln in text.splitlines() if ln.strip()], title
+
     soup = get_html(chapter_url)
 
     # Redirect sang jjwxc.net hoac domain ngoai -> ghi placeholder, xem nhu thanh cong
@@ -2166,7 +2463,7 @@ def _record_result(info: dict, out_dir, delay: float, do_translate: bool,
         if do_translate:
             st["trans_fail"][nid] = reason
         save_state(out_dir, st)
-        append_failed_novel(log_dir, f"{BASE_URL}/novel/{nid}.html", reason)
+        append_failed_novel(log_dir, novel_url_for_key(nid) if str(nid).isdigit() else nid, reason)
 
 
 def _scan_missing_chapters(cache_dir: Path) -> tuple:
@@ -2260,7 +2557,7 @@ def retry_failed(out_dir, delay: float, do_translate: bool, st: dict, log_dir,
 
     for nid in ids:
         try:
-            info = get_novel_info(f"{BASE_URL}/novel/{nid}.html")
+            info = get_novel_info(novel_url_for_key(nid)) if str(nid).isdigit() else None
         except Exception:
             info = None
         if not info:
@@ -2278,8 +2575,7 @@ def _process_stubs(stubs: list, out_dir, delay: float, do_translate: bool,
     """Xu ly danh sach novel stubs MOI: download + dich + luu state.
     Sau moi 5 truyen MOI -> kiem tra lai file fail de bo sung roi moi lay tiep."""
     for stub in stubs:
-        m = re.search(r"/novel/(\d+)", stub["novel_url"])
-        nid = m.group(1) if m else stub["novel_url"]
+        nid = stub.get("key") or novel_key(stub["novel_url"])
         prefix = f"[{label}] " if label else ""
 
         if _is_fully_done(nid, st, do_translate):
@@ -2511,7 +2807,7 @@ def main():
         print(f"[*] Phat hien link chuong -> chuyen ve trang truyen: {url}")
 
     # ── Tai 1 truyen cu the ──────────────────────────────────
-    if "/novel/" in url:
+    if "/novel/" in url or "/books/" in url:
         # Kiem tra va tai lai truyen fail truoc (giong listing mode)
         st = load_state(out_dir)
         retry_failed(out_dir, args.delay, do_translate, st, out_dir,

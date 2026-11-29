@@ -156,7 +156,7 @@ def parse_origin_header(text: str) -> dict | None:
     if not url:
         return None
         
-    m_id = re.search(r"/novel/(\d+)", url)
+    m_id = re.search(r"/(?:novel|books)/(\d+)", url)  # web mới (2026-11-22): /books/<book_no>
     if not m_id:
         return None
 
@@ -332,7 +332,7 @@ def sync_progress_files(origin_dir: Path, trans_dir: Path):
                             parts = line_strip.split(":", 1)
                             if len(parts) > 1:
                                 url = parts[1].strip()
-                                match = re.search(r"novel/(\d+)", url)
+                                match = re.search(r"(?:novel|books)/(\d+)", url)
                                 if match:
                                     novel_id = match.group(1)
                                     break
